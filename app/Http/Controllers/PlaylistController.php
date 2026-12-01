@@ -4,16 +4,23 @@ namespace App\Http\Controllers;
 
 use App\Models\Playlist;
 use App\Models\Song;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\Process\Process;
 
 class PlaylistController extends Controller
 {
+    private const YOUTUBE_TITLE_SUFFIX_PATTERN = '/(?:\s*[\(\[]\s*|\s*[-–—]\s*|\s+)(?:official|lyrics?|music video|video|videoclip|audio|visuali[sz]er)\b.*$/iu';
+
     public function index()
     {
         $playlists = Playlist::withCount('songs')
@@ -140,6 +147,131 @@ class PlaylistController extends Controller
             ->with('success', 'Song uploaded successfully!');
     }
 
+    public function bulkStoreSongs(Request $request, Playlist $playlist): RedirectResponse
+    {
+        $validated = $request->validate([
+            'audio_files' => ['required', 'array', 'min:1', 'max:20'],
+            'audio_files.*' => ['required', 'file', 'mimes:mp3', 'extensions:mp3', 'max:51200'],
+        ]);
+        $uploadedCount = 0;
+        $songsWithoutCoverArt = 0;
+        $failures = [];
+        $metadataWarnings = [];
+        $musicBrainzLookups = 0;
+
+        foreach ($validated['audio_files'] as $audioFile) {
+            $audioData = [];
+            $coverPath = null;
+
+            try {
+                $metadata = $this->readAudioMetadata($audioFile);
+                $title = $metadata['title'] !== ''
+                    ? $metadata['title']
+                    : pathinfo($audioFile->getClientOriginalName(), PATHINFO_FILENAME);
+                $title = trim($title);
+
+                if ($title === '') {
+                    $title = 'Untitled track';
+                }
+
+                $resolvedMetadata = null;
+
+                if ($this->hasUnreliableAudioMetadata($metadata['title'], $metadata['artist'])) {
+                    if ($musicBrainzLookups > 0) {
+                        Sleep::for(1)->seconds();
+                    }
+
+                    $musicBrainzLookups++;
+
+                    try {
+                        $resolvedMetadata = $this->lookupMusicBrainzMetadata(
+                            $metadata['title'],
+                            $metadata['artist']
+                        );
+                    } catch (ConnectionException|RequestException $exception) {
+                        Log::warning('MusicBrainz metadata lookup failed.', [
+                            'exception' => $exception,
+                        ]);
+                    }
+
+                    if ($resolvedMetadata === null) {
+                        $metadataWarnings[] = $title;
+                    }
+                }
+
+                if ($resolvedMetadata !== null) {
+                    $title = $resolvedMetadata['title'];
+                    $artistNames = $resolvedMetadata['artist_names'];
+                } else {
+                    $artistNames = preg_split('/(?:\r\n|\r|\n|;)/', $metadata['artist']) ?: [];
+                }
+
+                if (mb_strlen($title) > 255) {
+                    throw ValidationException::withMessages([
+                        'audio_files' => 'The detected song title is longer than 255 characters.',
+                    ]);
+                }
+
+                $artist = $this->normalizeArtistNames(implode("\n", $artistNames));
+                $audioData = $this->processAudioFile($audioFile);
+                $coverPath = $this->extractEmbeddedCoverImage($audioFile);
+
+                $playlist->songs()->create([
+                    'title' => $title,
+                    'artist' => $artist,
+                    'cover_image' => $coverPath,
+                    ...$audioData,
+                ]);
+
+                $uploadedCount++;
+
+                if ($coverPath === null) {
+                    $songsWithoutCoverArt++;
+                }
+            } catch (ValidationException $exception) {
+                if ($audioData !== []) {
+                    Storage::disk('public')->delete([
+                        $audioData['audio_path'],
+                        $audioData['clip_path'],
+                    ]);
+                }
+
+                if ($coverPath !== null) {
+                    Storage::disk('public')->delete($coverPath);
+                }
+
+                $messages = collect($exception->errors())->flatten()->all();
+                $failures[] = $audioFile->getClientOriginalName().': '.implode(' ', $messages);
+            }
+        }
+
+        if ($uploadedCount === 0) {
+            return back()
+                ->withErrors(['audio_files' => $failures])
+                ->withInput();
+        }
+
+        $successMessage = 'Uploaded '.$uploadedCount.' '.Str::plural('song', $uploadedCount).'.';
+
+        if ($songsWithoutCoverArt > 0) {
+            $successMessage .= ' '.$songsWithoutCoverArt.' '
+                .Str::plural('song', $songsWithoutCoverArt)
+                .' '.($songsWithoutCoverArt === 1 ? 'has' : 'have')
+                .' no embedded cover art.';
+        }
+
+        $redirect = redirect()
+            ->route('playlists.show', $playlist)
+            ->with('success', $successMessage)
+            ->with('bulk_upload_errors', $failures);
+
+        if ($metadataWarnings !== []) {
+            $redirect->with('metadata_warnings', array_values(array_unique($metadataWarnings)));
+        }
+
+        return $redirect;
+    }
+
     public function updateSong(Request $request, Playlist $playlist, Song $song): RedirectResponse
     {
         $validated = $request->validate([
@@ -219,6 +351,152 @@ class PlaylistController extends Controller
             ->with('success', 'Song deleted successfully!');
     }
 
+    private function hasUnreliableAudioMetadata(string $title, string $artists): bool
+    {
+        return preg_match(self::YOUTUBE_TITLE_SUFFIX_PATTERN, $title) === 1
+            || preg_match('/\s+-\s+Topic\b/iu', $artists) === 1;
+    }
+
+    /**
+     * @return array{title: string, artist_names: list<string>}|null
+     */
+    private function lookupMusicBrainzMetadata(string $title, string $artists): ?array
+    {
+        $hasVideoSuffix = preg_match(self::YOUTUBE_TITLE_SUFFIX_PATTERN, $title) === 1;
+        $searchTitle = preg_replace(self::YOUTUBE_TITLE_SUFFIX_PATTERN, '', $title) ?? $title;
+        $titleArtistHints = [];
+
+        if ($hasVideoSuffix && preg_match('/^(.+?)\s+[-–—]\s+(.+)$/u', trim($searchTitle), $matches) === 1) {
+            $titleArtistHints = $this->splitMusicBrainzArtistHints($matches[1]);
+            $searchTitle = $matches[2];
+        }
+
+        $searchTitle = trim($searchTitle, " \t\n\r\0\x0B-–—");
+
+        if ($searchTitle === '') {
+            return null;
+        }
+
+        $response = Http::acceptJson()
+            ->withUserAgent('SongSpot/1.0 (https://github.com/RucolaLuca/songspot)')
+            ->connectTimeout(3)
+            ->timeout(5)
+            ->get('https://musicbrainz.org/ws/2/recording/', [
+                'query' => 'recording:"'.$this->escapeMusicBrainzSearchTerm($searchTitle).'"',
+                'fmt' => 'json',
+                'limit' => 10,
+            ])
+            ->throw()
+            ->json();
+
+        $recordings = is_array($response) && is_array($response['recordings'] ?? null)
+            ? $response['recordings']
+            : [];
+        $artistHints = array_map(
+            fn (string $hint): string => $this->normalizeMusicBrainzText($hint),
+            [...$titleArtistHints, ...$this->splitMusicBrainzArtistHints($artists)]
+        );
+        $normalizedSearchTitle = $this->normalizeMusicBrainzText($searchTitle);
+        $matches = [];
+        $hintedMatches = [];
+
+        foreach ($recordings as $recording) {
+            if (
+                ! is_array($recording)
+                || ! is_numeric($recording['score'] ?? null)
+                || (int) $recording['score'] < 95
+                || ! is_string($recording['title'] ?? null)
+                || $this->normalizeMusicBrainzText($recording['title']) !== $normalizedSearchTitle
+                || ! is_array($recording['artist-credit'] ?? null)
+            ) {
+                continue;
+            }
+
+            $artistNames = [];
+            $normalizedArtistNames = [];
+
+            foreach ($recording['artist-credit'] as $credit) {
+                if (! is_array($credit)) {
+                    continue;
+                }
+
+                $creditName = $credit['name'] ?? $credit['artist']['name'] ?? null;
+
+                if (! is_string($creditName) || trim($creditName) === '') {
+                    continue;
+                }
+
+                $normalizedCreditName = $this->normalizeMusicBrainzText($creditName);
+
+                if (in_array($normalizedCreditName, $normalizedArtistNames, true)) {
+                    continue;
+                }
+
+                $artistNames[] = trim($creditName);
+                $normalizedArtistNames[] = $normalizedCreditName;
+            }
+
+            if ($artistNames === [] || count($artistNames) > 8) {
+                continue;
+            }
+
+            $matchKey = serialize($normalizedArtistNames);
+            $match = [
+                'title' => trim($recording['title']),
+                'artist_names' => $artistNames,
+            ];
+            $matches[$matchKey] = $match;
+
+            if (array_intersect($artistHints, $normalizedArtistNames) !== []) {
+                $hintedMatches[$matchKey] = $match;
+            }
+        }
+
+        $confidentMatches = $hintedMatches !== [] ? $hintedMatches : $matches;
+
+        return count($confidentMatches) === 1
+            ? array_values($confidentMatches)[0]
+            : null;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function splitMusicBrainzArtistHints(string $artists): array
+    {
+        $artistLines = preg_split('/(?:\r\n|\r|\n|;)/', $artists) ?: [];
+        $hints = [];
+
+        foreach ($artistLines as $artistLine) {
+            $artistLine = preg_replace('/\s+-\s+Topic\s*$/iu', '', trim($artistLine)) ?? $artistLine;
+            $artistNames = preg_split('/\s*(?:&|,|\b(?:feat(?:uring)?|ft)\.?)\s*/iu', $artistLine) ?: [];
+
+            foreach ($artistNames as $artistName) {
+                if (trim($artistName) !== '') {
+                    $hints[] = trim($artistName);
+                }
+            }
+        }
+
+        return $hints;
+    }
+
+    private function normalizeMusicBrainzText(string $value): string
+    {
+        $value = preg_replace('/\s+/u', ' ', trim($value)) ?? trim($value);
+
+        return mb_strtolower($value);
+    }
+
+    private function escapeMusicBrainzSearchTerm(string $value): string
+    {
+        return preg_replace_callback(
+            '/[+\-&|!(){}\[\]^"~*?:\\\\\/]/u',
+            fn (array $matches): string => '\\'.$matches[0],
+            $value
+        ) ?? $value;
+    }
+
     private function normalizeArtistNames(?string $artists): ?string
     {
         if ($artists === null) {
@@ -237,6 +515,133 @@ class PlaylistController extends Controller
         }
 
         return $names === [] ? null : implode("\n", $names);
+    }
+
+    /**
+     * @return array{title: string, artist: string}
+     */
+    private function readAudioMetadata(UploadedFile $audio): array
+    {
+        $probe = new Process([
+            'ffprobe',
+            '-v', 'error',
+            '-show_entries', 'format_tags=title,artist',
+            '-of', 'json',
+            $audio->getPathname(),
+        ]);
+        $probe->run();
+
+        if (! $probe->isSuccessful()) {
+            throw ValidationException::withMessages([
+                'audio_files' => 'Could not read the MP3 tags. Make sure FFmpeg and FFprobe are installed and try another file.',
+            ]);
+        }
+
+        $metadata = json_decode($probe->getOutput(), true);
+
+        if (! is_array($metadata)) {
+            throw ValidationException::withMessages([
+                'audio_files' => 'Could not parse the MP3 tags from this file.',
+            ]);
+        }
+
+        $tags = $metadata['format']['tags'] ?? [];
+
+        if (! is_array($tags)) {
+            throw ValidationException::withMessages([
+                'audio_files' => 'Could not parse the MP3 tags from this file.',
+            ]);
+        }
+
+        $tags = array_change_key_case($tags, CASE_LOWER);
+
+        return [
+            'title' => trim((string) ($tags['title'] ?? '')),
+            'artist' => trim((string) ($tags['artist'] ?? '')),
+        ];
+    }
+
+    private function extractEmbeddedCoverImage(UploadedFile $audio): ?string
+    {
+        $probe = new Process([
+            'ffprobe',
+            '-v', 'error',
+            '-show_entries', 'stream=index:stream_disposition=attached_pic',
+            '-of', 'json',
+            $audio->getPathname(),
+        ]);
+        $probe->run();
+
+        if (! $probe->isSuccessful()) {
+            throw ValidationException::withMessages([
+                'audio_files' => 'Could not inspect the MP3 for embedded cover art.',
+            ]);
+        }
+
+        $metadata = json_decode($probe->getOutput(), true);
+
+        if (! is_array($metadata) || ! is_array($metadata['streams'] ?? null)) {
+            throw ValidationException::withMessages([
+                'audio_files' => 'Could not inspect the MP3 streams for embedded cover art.',
+            ]);
+        }
+
+        $streams = $metadata['streams'];
+        $coverStreamIndex = null;
+
+        foreach ($streams as $stream) {
+            if (($stream['disposition']['attached_pic'] ?? 0) === 1) {
+                $coverStreamIndex = $stream['index'] ?? null;
+
+                break;
+            }
+        }
+
+        if (! is_int($coverStreamIndex)) {
+            return null;
+        }
+
+        $temporaryPath = tempnam(sys_get_temp_dir(), 'songspot-cover-');
+
+        if (! is_string($temporaryPath)) {
+            throw ValidationException::withMessages([
+                'audio_files' => 'Could not prepare the embedded cover art for import.',
+            ]);
+        }
+
+        $coverImagePath = $temporaryPath.'.jpg';
+        unlink($temporaryPath);
+
+        try {
+            $extract = new Process([
+                'ffmpeg',
+                '-y',
+                '-v', 'error',
+                '-i', $audio->getPathname(),
+                '-map', '0:'.$coverStreamIndex,
+                '-frames:v', '1',
+                $coverImagePath,
+            ]);
+            $extract->run();
+
+            if (! $extract->isSuccessful() || ! is_file($coverImagePath)) {
+                throw ValidationException::withMessages([
+                    'audio_files' => 'Could not extract the embedded cover art from this MP3.',
+                ]);
+            }
+
+            return $this->storeCoverImage(new UploadedFile(
+                $coverImagePath,
+                'embedded-cover.jpg',
+                'image/jpeg',
+                null,
+                true
+            ));
+        } finally {
+            if (is_file($coverImagePath)) {
+                unlink($coverImagePath);
+            }
+        }
     }
 
     private function storeCoverImage(UploadedFile $coverImage): string

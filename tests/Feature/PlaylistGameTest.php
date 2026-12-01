@@ -5,7 +5,10 @@ namespace Tests\Feature;
 use App\Models\Playlist;
 use App\Models\Song;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Symfony\Component\Process\Process;
 use Tests\TestCase;
@@ -71,6 +74,8 @@ class PlaylistGameTest extends TestCase
             ->assertSee('data-audio-time', false)
             ->assertSee('value="10"', false)
             ->assertSee('10%</output>', false)
+            ->assertSee('name="audio_files[]"', false)
+            ->assertSee('multiple', false)
             ->assertDontSee('<audio controls', false)
             ->assertSee('src="'.asset('storage/'.$song->audio_path).'"', false)
             ->assertDontSee(asset('storage/'.$song->clip_path));
@@ -123,6 +128,355 @@ class PlaylistGameTest extends TestCase
         $this->get(route('playlists.show', $playlist))
             ->assertOk()
             ->assertSee('src="'.asset('storage/'.$song->cover_image).'"', false);
+    }
+
+    public function test_bulk_song_upload_imports_tags_and_embedded_cover_art(): void
+    {
+        Storage::fake('public');
+        $playlist = Playlist::create(['name' => 'My playlist']);
+        $temporaryPath = tempnam(sys_get_temp_dir(), 'songspot-');
+        $coverPath = $temporaryPath.'.jpg';
+        $taggedSongPath = $temporaryPath.'.tagged.mp3';
+        $untaggedSongPath = $temporaryPath.'.untagged.mp3';
+        unlink($temporaryPath);
+
+        try {
+            (new Process([
+                'ffmpeg',
+                '-y',
+                '-v', 'error',
+                '-f', 'lavfi',
+                '-i', 'color=c=red:s=64x64',
+                '-frames:v', '1',
+                $coverPath,
+            ]))->mustRun();
+
+            $this->createTestMp3(
+                $taggedSongPath,
+                $coverPath,
+                'Tagged song',
+                'Artist One - Topic; Artist Two - Topic'
+            );
+            $this->createTestMp3($untaggedSongPath);
+
+            $this->post(route('playlists.songs.bulk-store', $playlist), [
+                'audio_files' => [
+                    new UploadedFile($taggedSongPath, 'tagged.mp3', 'audio/mpeg', null, true),
+                    new UploadedFile($untaggedSongPath, 'filename-fallback.mp3', 'audio/mpeg', null, true),
+                ],
+            ])->assertRedirect(route('playlists.show', $playlist))
+                ->assertSessionHas('success', 'Uploaded 2 songs. 1 song has no embedded cover art.');
+        } finally {
+            foreach ([$coverPath, $taggedSongPath, $untaggedSongPath] as $path) {
+                if (file_exists($path)) {
+                    unlink($path);
+                }
+            }
+        }
+
+        $taggedSong = $playlist->songs()->where('title', 'Tagged song')->firstOrFail();
+        $untaggedSong = $playlist->songs()->where('title', 'filename-fallback')->firstOrFail();
+
+        $this->assertSame("Artist One\nArtist Two", $taggedSong->artist);
+        $this->assertNotNull($taggedSong->cover_image);
+        $this->assertNotNull($taggedSong->audio_path);
+        $this->assertNotNull($taggedSong->clip_path);
+        Storage::disk('public')->assertExists($taggedSong->cover_image);
+        Storage::disk('public')->assertExists($taggedSong->audio_path);
+        Storage::disk('public')->assertExists($taggedSong->clip_path);
+
+        $this->assertNull($untaggedSong->artist);
+        $this->assertNull($untaggedSong->cover_image);
+        $this->assertNotNull($untaggedSong->audio_path);
+        Storage::disk('public')->assertExists($untaggedSong->audio_path);
+    }
+
+    public function test_bulk_upload_uses_confident_musicbrainz_credits_for_youtube_topic_tags(): void
+    {
+        Http::preventStrayRequests();
+        Http::fake([
+            'musicbrainz.org/ws/2/recording/*' => Http::response([
+                'recordings' => [[
+                    'title' => 'No Stopping (Lust)',
+                    'score' => 100,
+                    'artist-credit' => [
+                        ['name' => 'Yoshiko', 'artist' => ['name' => 'Yoshiko'], 'joinphrase' => ' & '],
+                        ['name' => 'Anderex', 'artist' => ['name' => 'Anderex'], 'joinphrase' => ''],
+                    ],
+                ]],
+            ]),
+        ]);
+        Storage::fake('public');
+        $playlist = Playlist::create(['name' => 'My playlist']);
+        $temporaryPath = tempnam(sys_get_temp_dir(), 'songspot-');
+        $songPath = $temporaryPath.'.mp3';
+        unlink($temporaryPath);
+
+        try {
+            $this->createTestMp3(
+                $songPath,
+                title: 'No Stopping (Lust)',
+                artist: 'yoshiko - Topic'
+            );
+
+            $this->post(route('playlists.songs.bulk-store', $playlist), [
+                'audio_files' => [
+                    new UploadedFile($songPath, 'no-stopping.mp3', 'audio/mpeg', null, true),
+                ],
+            ])->assertRedirect(route('playlists.show', $playlist))
+                ->assertSessionHas('success', 'Uploaded 1 song. 1 song has no embedded cover art.')
+                ->assertSessionMissing('metadata_warnings');
+        } finally {
+            if (file_exists($songPath)) {
+                unlink($songPath);
+            }
+        }
+
+        $song = $playlist->songs()->firstOrFail();
+
+        $this->assertSame('No Stopping (Lust)', $song->title);
+        $this->assertSame("Yoshiko\nAnderex", $song->artist);
+        $this->assertDatabaseHas('songs', [
+            'id' => $song->id,
+            'title' => 'No Stopping (Lust)',
+            'artist' => "Yoshiko\nAnderex",
+        ]);
+
+        Http::assertSent(function (HttpRequest $request): bool {
+            parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $query);
+
+            return $request->hasHeader(
+                'User-Agent',
+                'SongSpot/1.0 (https://github.com/RucolaLuca/songspot)'
+            ) && ($query['query'] ?? null) === 'recording:"No Stopping \(Lust\)"';
+        });
+    }
+
+    public function test_bulk_upload_cleans_youtube_title_prefix_and_imports_all_artist_credits(): void
+    {
+        Http::preventStrayRequests();
+        Http::fake([
+            'musicbrainz.org/ws/2/recording/*' => Http::response([
+                'recordings' => [[
+                    'title' => 'RAZORBLADE',
+                    'score' => 100,
+                    'artist-credit' => [
+                        ['name' => 'Invaderz', 'artist' => ['name' => 'Invaderz'], 'joinphrase' => ' & '],
+                        ['name' => 'EQUAL2', 'artist' => ['name' => 'EQUAL2'], 'joinphrase' => ''],
+                    ],
+                ]],
+            ]),
+        ]);
+        Storage::fake('public');
+        $playlist = Playlist::create(['name' => 'My playlist']);
+        $temporaryPath = tempnam(sys_get_temp_dir(), 'songspot-');
+        $songPath = $temporaryPath.'.mp3';
+        unlink($temporaryPath);
+
+        try {
+            $this->createTestMp3(
+                $songPath,
+                title: 'Invaderz & EQUAL2 - RAZORBLADE (Official Uptempo Videoclip)',
+                artist: 'Invaderz'
+            );
+
+            $this->post(route('playlists.songs.bulk-store', $playlist), [
+                'audio_files' => [
+                    new UploadedFile($songPath, 'razorblade.mp3', 'audio/mpeg', null, true),
+                ],
+            ])->assertRedirect(route('playlists.show', $playlist))
+                ->assertSessionMissing('metadata_warnings');
+        } finally {
+            if (file_exists($songPath)) {
+                unlink($songPath);
+            }
+        }
+
+        $song = $playlist->songs()->firstOrFail();
+
+        $this->assertSame('RAZORBLADE', $song->title);
+        $this->assertSame("Invaderz\nEQUAL2", $song->artist);
+    }
+
+    public function test_bulk_upload_keeps_mp3_tags_when_musicbrainz_results_are_ambiguous(): void
+    {
+        Http::preventStrayRequests();
+        Http::fake([
+            'musicbrainz.org/ws/2/recording/*' => Http::response([
+                'recordings' => [
+                    [
+                        'title' => 'Same Song',
+                        'score' => 100,
+                        'artist-credit' => [
+                            ['name' => 'Artist One', 'artist' => ['name' => 'Artist One'], 'joinphrase' => ''],
+                        ],
+                    ],
+                    [
+                        'title' => 'Same Song',
+                        'score' => 100,
+                        'artist-credit' => [
+                            ['name' => 'Artist Two', 'artist' => ['name' => 'Artist Two'], 'joinphrase' => ''],
+                        ],
+                    ],
+                ],
+            ]),
+        ]);
+        Storage::fake('public');
+        $playlist = Playlist::create(['name' => 'My playlist']);
+        $temporaryPath = tempnam(sys_get_temp_dir(), 'songspot-');
+        $songPath = $temporaryPath.'.mp3';
+        unlink($temporaryPath);
+
+        try {
+            $this->createTestMp3(
+                $songPath,
+                title: 'Same Song (Official Video)',
+                artist: 'Upload Channel - Topic'
+            );
+
+            $this->post(route('playlists.songs.bulk-store', $playlist), [
+                'audio_files' => [
+                    new UploadedFile($songPath, 'same-song.mp3', 'audio/mpeg', null, true),
+                ],
+            ])->assertRedirect(route('playlists.show', $playlist))
+                ->assertSessionHas('metadata_warnings', ['Same Song (Official Video)']);
+        } finally {
+            if (file_exists($songPath)) {
+                unlink($songPath);
+            }
+        }
+
+        $song = $playlist->songs()->firstOrFail();
+
+        $this->assertSame('Same Song (Official Video)', $song->title);
+        $this->assertSame('Upload Channel', $song->artist);
+        $this->get(route('playlists.show', $playlist))
+            ->assertOk()
+            ->assertSee('Online metadata could not confidently match these songs')
+            ->assertSee('Same Song (Official Video)');
+    }
+
+    public function test_bulk_upload_keeps_mp3_tags_when_musicbrainz_is_unavailable(): void
+    {
+        Http::preventStrayRequests();
+        Http::fake([
+            'musicbrainz.org/ws/2/recording/*' => Http::response([], 503),
+        ]);
+        Storage::fake('public');
+        $playlist = Playlist::create(['name' => 'My playlist']);
+        $temporaryPath = tempnam(sys_get_temp_dir(), 'songspot-');
+        $songPath = $temporaryPath.'.mp3';
+        unlink($temporaryPath);
+
+        try {
+            $this->createTestMp3(
+                $songPath,
+                title: 'Broken Song (Official Audio)',
+                artist: 'Broken Channel - Topic'
+            );
+
+            $this->post(route('playlists.songs.bulk-store', $playlist), [
+                'audio_files' => [
+                    new UploadedFile($songPath, 'broken-song.mp3', 'audio/mpeg', null, true),
+                ],
+            ])->assertRedirect(route('playlists.show', $playlist))
+                ->assertSessionHas('metadata_warnings', ['Broken Song (Official Audio)']);
+        } finally {
+            if (file_exists($songPath)) {
+                unlink($songPath);
+            }
+        }
+
+        $this->assertDatabaseHas('songs', [
+            'playlist_id' => $playlist->id,
+            'title' => 'Broken Song (Official Audio)',
+            'artist' => 'Broken Channel',
+        ]);
+    }
+
+    public function test_artist_topic_suffix_is_hidden_for_existing_songs_and_removed_on_save(): void
+    {
+        $playlist = Playlist::create(['name' => 'My playlist']);
+        $song = $playlist->songs()->create([
+            'title' => 'Legacy metadata',
+            'artist' => 'Temporary artist',
+        ]);
+        DB::table('songs')
+            ->where('id', $song->id)
+            ->update(['artist' => "Imported Artist - Topic\nCollaborator - Topic"]);
+
+        $song->refresh();
+
+        $this->assertSame("Imported Artist\nCollaborator", $song->artist);
+
+        $this->get(route('playlists.show', $playlist))
+            ->assertOk()
+            ->assertSee('Imported Artist & Collaborator')
+            ->assertDontSee('- Topic');
+
+        $song->update(['artist' => 'Edited Artist - Topic']);
+
+        $this->assertSame('Edited Artist', $song->fresh()->artist);
+        $this->assertDatabaseHas('songs', [
+            'id' => $song->id,
+            'artist' => 'Edited Artist',
+        ]);
+    }
+
+    public function test_bulk_song_upload_rejects_non_mp3_files(): void
+    {
+        Storage::fake('public');
+        $playlist = Playlist::create(['name' => 'My playlist']);
+
+        $this->from(route('playlists.show', $playlist))
+            ->post(route('playlists.songs.bulk-store', $playlist), [
+                'audio_files' => [
+                    UploadedFile::fake()->create('track.wav', 1, 'audio/wav'),
+                ],
+            ])->assertRedirect(route('playlists.show', $playlist))
+            ->assertSessionHasErrors('audio_files.0');
+
+        $this->assertDatabaseCount('songs', 0);
+        $this->assertSame([], Storage::disk('public')->allFiles());
+    }
+
+    public function test_bulk_song_upload_reports_invalid_files_and_keeps_successful_imports(): void
+    {
+        Storage::fake('public');
+        $playlist = Playlist::create(['name' => 'My playlist']);
+        $temporaryPath = tempnam(sys_get_temp_dir(), 'songspot-');
+        $validSongPath = $temporaryPath.'.valid.mp3';
+        $shortSongPath = $temporaryPath.'.short.mp3';
+        unlink($temporaryPath);
+
+        try {
+            $this->createTestMp3($validSongPath);
+            $this->createTestMp3($shortSongPath, durationSeconds: 10);
+
+            $this->post(route('playlists.songs.bulk-store', $playlist), [
+                'audio_files' => [
+                    new UploadedFile($validSongPath, 'valid.mp3', 'audio/mpeg', null, true),
+                    new UploadedFile($shortSongPath, 'short.mp3', 'audio/mpeg', null, true),
+                ],
+            ])->assertRedirect(route('playlists.show', $playlist))
+                ->assertSessionHas('success', 'Uploaded 1 song. 1 song has no embedded cover art.')
+                ->assertSessionHas('bulk_upload_errors', [
+                    'short.mp3: The audio file must be at least 15 seconds long.',
+                ]);
+        } finally {
+            foreach ([$validSongPath, $shortSongPath] as $path) {
+                if (file_exists($path)) {
+                    unlink($path);
+                }
+            }
+        }
+
+        $song = $playlist->songs()->firstOrFail();
+
+        $this->assertSame('valid', $song->title);
+        $this->assertDatabaseCount('songs', 1);
+        Storage::disk('public')->assertExists($song->audio_path);
+        Storage::disk('public')->assertExists($song->clip_path);
     }
 
     public function test_song_cover_art_can_be_replaced_and_old_cover_is_removed(): void
@@ -514,5 +868,58 @@ class PlaylistGameTest extends TestCase
             'playlist_id' => $playlist->id,
         ])->assertUnprocessable()
             ->assertJsonPath('message', 'Upload at least two audio files to play a guessing round. Spotify embeds cannot be used as game clips.');
+    }
+
+    private function createTestMp3(
+        string $audioPath,
+        ?string $coverPath = null,
+        ?string $title = null,
+        ?string $artist = null,
+        int $durationSeconds = 16,
+    ): void {
+        $command = [
+            'ffmpeg',
+            '-y',
+            '-v', 'error',
+            '-f', 'lavfi',
+            '-i', 'sine=frequency=440:duration='.$durationSeconds,
+        ];
+
+        if ($coverPath !== null) {
+            $command = [...$command, '-loop', '1', '-framerate', '1', '-i', $coverPath];
+        }
+
+        $command = [...$command, '-map', '0:a'];
+
+        if ($coverPath !== null) {
+            $command = [...$command, '-map', '1:v'];
+        }
+
+        $command = [...$command, '-c:a', 'libmp3lame', '-b:a', '64k'];
+
+        if ($coverPath !== null) {
+            $command = [
+                ...$command,
+                '-c:v', 'copy',
+                '-disposition:v', 'attached_pic',
+                '-id3v2_version', '3',
+            ];
+        }
+
+        if ($title !== null) {
+            $command = [...$command, '-metadata', 'title='.$title];
+        }
+
+        if ($artist !== null) {
+            $command = [...$command, '-metadata', 'artist='.$artist];
+        }
+
+        if ($coverPath !== null) {
+            $command[] = '-shortest';
+        }
+
+        $command[] = $audioPath;
+
+        (new Process($command))->mustRun();
     }
 }

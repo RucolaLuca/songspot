@@ -33,6 +33,116 @@ document.querySelectorAll('input[type="range"]').forEach(slider => {
     slider.addEventListener('input', () => updateRangeProgress(slider));
 });
 
+function cropWhiteCoverMargins(image) {
+    if (!image.complete) {
+        image.addEventListener('load', () => cropWhiteCoverMargins(image), { once: true });
+        return;
+    }
+
+    if (!image.naturalWidth || !image.naturalHeight) {
+        return;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+
+    const context = canvas.getContext('2d');
+
+    if (!context) {
+        return;
+    }
+
+    context.drawImage(image, 0, 0);
+
+    const { data, width, height } = context.getImageData(0, 0, canvas.width, canvas.height);
+    const isWhiteRow = row => {
+        let whitePixels = 0;
+
+        for (let column = 0; column < width; column++) {
+            const pixel = (row * width + column) * 4;
+
+            if (
+                data[pixel] > 245
+                && data[pixel + 1] > 245
+                && data[pixel + 2] > 245
+                && data[pixel + 3] > 245
+            ) {
+                whitePixels++;
+            }
+        }
+
+        return whitePixels / width >= 0.98;
+    };
+
+    const maximumMargin = Math.floor(height * 0.3);
+    let topMargin = 0;
+    let bottomMargin = 0;
+
+    while (topMargin < maximumMargin && isWhiteRow(topMargin)) {
+        topMargin++;
+    }
+
+    while (bottomMargin < maximumMargin && isWhiteRow(height - bottomMargin - 1)) {
+        bottomMargin++;
+    }
+
+    if (
+        topMargin < 2
+        || bottomMargin < 2
+        || topMargin + bottomMargin > height * 0.5
+        || Math.abs(topMargin - bottomMargin) > height * 0.05
+        || isWhiteRow(Math.floor(height / 2))
+    ) {
+        return;
+    }
+
+    const croppedHeight = height - topMargin - bottomMargin;
+    const squareSize = Math.min(width, croppedHeight);
+    const horizontalCrop = (width - squareSize) / 2;
+    const verticalCrop = (croppedHeight - squareSize) / 2;
+    const croppedCanvas = document.createElement('canvas');
+    croppedCanvas.width = squareSize;
+    croppedCanvas.height = squareSize;
+
+    const croppedContext = croppedCanvas.getContext('2d');
+
+    if (!croppedContext) {
+        return;
+    }
+
+    croppedContext.drawImage(
+        image,
+        horizontalCrop,
+        topMargin + verticalCrop,
+        squareSize,
+        squareSize,
+        0,
+        0,
+        squareSize,
+        squareSize,
+    );
+    image.src = croppedCanvas.toDataURL('image/png');
+}
+
+document.querySelectorAll('.song-cover img').forEach(cropWhiteCoverMargins);
+
+document.querySelectorAll('[data-bulk-song-files]').forEach(input => {
+    const maximumFiles = Number(input.dataset.maxFiles);
+
+    input.addEventListener('change', () => {
+        const exceedsMaximum = input.files.length > maximumFiles;
+
+        input.setCustomValidity(
+            exceedsMaximum ? `Select no more than ${maximumFiles} MP3 files at once.` : '',
+        );
+
+        if (exceedsMaximum) {
+            input.reportValidity();
+        }
+    });
+});
+
 function createAudioVolumeBoost(audio, slider, label) {
     let volumeGain;
 

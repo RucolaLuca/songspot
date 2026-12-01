@@ -45,6 +45,17 @@
         </p>
     @endif
 
+    @if (session('metadata_warnings'))
+        <div class="error-message">
+            <p>Online metadata could not confidently match these songs. Their MP3 tags were kept; please check their titles and artists:</p>
+            <ul>
+                @foreach (session('metadata_warnings') as $title)
+                    <li>{{ $title }}</li>
+                @endforeach
+            </ul>
+        </div>
+    @endif
+
 
     {{-- Validation errors --}}
     @if ($errors->any())
@@ -52,6 +63,17 @@
             @foreach ($errors->all() as $error)
                 <p>{{ $error }}</p>
             @endforeach
+        </div>
+    @endif
+
+    @if (session('bulk_upload_errors'))
+        <div class="error-message">
+            <p>Some files could not be imported:</p>
+            <ul>
+                @foreach (session('bulk_upload_errors') as $error)
+                    <li>{{ $error }}</li>
+                @endforeach
+            </ul>
         </div>
     @endif
 
@@ -102,6 +124,36 @@
             >
 
             <button type="submit">+ Upload song</button>
+        </form>
+    </div>
+
+    <div class="card">
+        <h2>Bulk upload MP3s</h2>
+        <p class="form-help">
+            Select up to 20 MP3 files. Song titles and artists are read from each file’s tags; the filename is used when a title is missing. Embedded cover art is imported when available. Songs without cover art remain editable.
+        </p>
+
+        <form
+            action="{{ route('playlists.songs.bulk-store', $playlist) }}"
+            method="POST"
+            enctype="multipart/form-data"
+        >
+            @csrf
+
+            <label for="audio_files">MP3 files</label>
+            <input
+                type="file"
+                name="audio_files[]"
+                id="audio_files"
+                accept=".mp3,audio/mpeg"
+                data-bulk-song-files
+                data-max-files="20"
+                multiple
+                required
+            >
+            <p class="form-help">Each file must be at least 15 seconds and no larger than 50 MB. Large selections may need to be uploaded in smaller batches.</p>
+
+            <button type="submit">Upload songs</button>
         </form>
     </div>
 

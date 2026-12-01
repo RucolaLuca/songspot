@@ -26,6 +26,9 @@ Route::get('/playlists/{playlist}', [PlaylistController::class, 'show'])
 Route::post('/playlists/{playlist}/songs', [PlaylistController::class, 'storeSong'])
     ->name('playlists.songs.store');
 
+Route::post('/playlists/{playlist}/songs/bulk', [PlaylistController::class, 'bulkStoreSongs'])
+    ->name('playlists.songs.bulk-store');
+
 Route::patch('/playlists/{playlist}/songs/{song}', [PlaylistController::class, 'updateSong'])
     ->scopeBindings()
     ->name('playlists.songs.update');

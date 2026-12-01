@@ -17,6 +17,22 @@ window.searchPlaylists = function () {
 
 let sharedAudioContext;
 
+function updateRangeProgress(slider) {
+    const minimum = Number(slider.min || 0);
+    const maximum = Number(slider.max || 100);
+    const range = maximum - minimum;
+    const progress = range > 0
+        ? ((Number(slider.value) - minimum) / range) * 100
+        : 0;
+
+    slider.style.setProperty('--range-progress', `${progress}%`);
+}
+
+document.querySelectorAll('input[type="range"]').forEach(slider => {
+    updateRangeProgress(slider);
+    slider.addEventListener('input', () => updateRangeProgress(slider));
+});
+
 function createAudioVolumeBoost(audio, slider, label) {
     let volumeGain;
 
@@ -62,10 +78,55 @@ document.querySelectorAll('[data-audio-preview]').forEach(preview => {
     const audio = preview.querySelector('audio');
     const playButton = preview.querySelector('[data-audio-toggle]');
     const playIcon = playButton.querySelector('span');
+    const seekSlider = preview.querySelector('[data-audio-seek]');
+    const timeLabel = preview.querySelector('[data-audio-time]');
     const volumeSlider = preview.querySelector('[data-audio-volume]');
     const volumeLabel = preview.querySelector('[data-volume-label]');
     const volumeStatus = preview.querySelector('[data-volume-status]');
     const volumeBoost = createAudioVolumeBoost(audio, volumeSlider, volumeLabel);
+
+    function formatAudioTime(seconds) {
+        if (!Number.isFinite(seconds)) {
+            return '0:00';
+        }
+
+        const wholeSeconds = Math.floor(seconds);
+        const minutes = Math.floor(wholeSeconds / 60);
+        const remainingSeconds = String(wholeSeconds % 60).padStart(2, '0');
+
+        return `${minutes}:${remainingSeconds}`;
+    }
+
+    function updateSeekSlider() {
+        const duration = audio.duration;
+        const hasDuration = Number.isFinite(duration) && duration > 0;
+
+        seekSlider.disabled = !hasDuration;
+
+        if (audio.seeking) {
+            return;
+        }
+
+        if (hasDuration) {
+            seekSlider.value = String(Math.round((audio.currentTime / duration) * 1000));
+        }
+
+        timeLabel.textContent = `${formatAudioTime(audio.currentTime)} / ${formatAudioTime(duration)}`;
+    }
+
+    seekSlider.addEventListener('input', () => {
+        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            const seekTime = (Number(seekSlider.value) / 1000) * audio.duration;
+
+            timeLabel.textContent = `${formatAudioTime(seekTime)} / ${formatAudioTime(audio.duration)}`;
+            audio.currentTime = seekTime;
+        }
+    });
+
+    audio.addEventListener('loadedmetadata', updateSeekSlider);
+    audio.addEventListener('durationchange', updateSeekSlider);
+    audio.addEventListener('timeupdate', updateSeekSlider);
+    audio.addEventListener('seeked', updateSeekSlider);
 
     function updatePlayButton() {
         const isPlaying = !audio.paused && !audio.ended;

@@ -201,7 +201,7 @@
 
                     @if ($song->audio_path)
                         <div class="audio-preview" data-audio-preview>
-                            <audio preload="none">
+                            <audio preload="metadata">
                                 <source
                                     src="{{ asset('storage/' . $song->audio_path) }}"
                                     type="audio/mpeg"
@@ -218,19 +218,34 @@
                                 >
                                     <span aria-hidden="true">▶</span>
                                 </button>
-                                <div class="audio-volume">
-                                    <label for="song-volume-{{ $song->id }}">Volume</label>
-                                    <div class="clip-length-control">
+                                <div class="audio-track-controls">
+                                    <div class="audio-seek">
                                         <input
                                             type="range"
-                                            id="song-volume-{{ $song->id }}"
                                             min="0"
-                                            max="100"
+                                            max="1000"
                                             step="1"
-                                            value="100"
-                                            data-audio-volume
+                                            value="0"
+                                            aria-label="Song position for {{ $song->title }}"
+                                            data-audio-seek
+                                            disabled
                                         >
-                                        <output data-volume-label>100%</output>
+                                        <output data-audio-time>0:00 / 0:00</output>
+                                    </div>
+                                    <div class="audio-volume">
+                                        <label for="song-volume-{{ $song->id }}">Volume</label>
+                                        <div class="clip-length-control">
+                                            <input
+                                                type="range"
+                                                id="song-volume-{{ $song->id }}"
+                                                min="0"
+                                                max="100"
+                                                step="1"
+                                                value="10"
+                                                data-audio-volume
+                                            >
+                                            <output data-volume-label>10%</output>
+                                        </div>
                                     </div>
                                 </div>
                             </div>

@@ -67,6 +67,10 @@ class PlaylistGameTest extends TestCase
             ->assertSee('class="song-item"', false)
             ->assertSee('data-audio-toggle', false)
             ->assertSee('data-audio-volume', false)
+            ->assertSee('data-audio-seek', false)
+            ->assertSee('data-audio-time', false)
+            ->assertSee('value="10"', false)
+            ->assertSee('10%</output>', false)
             ->assertDontSee('<audio controls', false)
             ->assertSee('src="'.asset('storage/'.$song->audio_path).'"', false)
             ->assertDontSee(asset('storage/'.$song->clip_path));

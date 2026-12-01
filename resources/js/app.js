@@ -1,1 +1,277 @@
-//
+window.openImportModal = function () {
+    document.getElementById('importModal')?.classList.add('active');
+};
+
+window.closeImportModal = function () {
+    document.getElementById('importModal')?.classList.remove('active');
+};
+
+window.searchPlaylists = function () {
+    const search = document.getElementById('playlistSearch')?.value.toLowerCase() ?? '';
+
+    document.querySelectorAll('.playlist-card').forEach(card => {
+        const name = card.querySelector('.playlist-info a')?.textContent.toLowerCase() ?? '';
+        card.style.display = name.includes(search) ? '' : 'none';
+    });
+};
+
+let sharedAudioContext;
+
+function createAudioVolumeBoost(audio, slider, label) {
+    let volumeGain;
+
+    function setVolume() {
+        label.textContent = `${slider.value}%`;
+        if (volumeGain) {
+            volumeGain.gain.setTargetAtTime(
+                Number(slider.value) / 100,
+                sharedAudioContext.currentTime,
+                0.02,
+            );
+        }
+    }
+
+    slider.addEventListener('input', setVolume);
+
+    return {
+        enable() {
+            if (!window.AudioContext) {
+                return Promise.resolve();
+            }
+
+            if (!sharedAudioContext) {
+                sharedAudioContext = new AudioContext();
+            }
+
+            if (!volumeGain) {
+                const source = sharedAudioContext.createMediaElementSource(audio);
+                volumeGain = sharedAudioContext.createGain();
+
+                source.connect(volumeGain);
+                volumeGain.connect(sharedAudioContext.destination);
+            }
+
+            setVolume();
+
+            return sharedAudioContext.resume();
+        },
+    };
+}
+
+document.querySelectorAll('[data-audio-preview]').forEach(preview => {
+    const audio = preview.querySelector('audio');
+    const playButton = preview.querySelector('[data-audio-toggle]');
+    const playIcon = playButton.querySelector('span');
+    const volumeSlider = preview.querySelector('[data-audio-volume]');
+    const volumeLabel = preview.querySelector('[data-volume-label]');
+    const volumeStatus = preview.querySelector('[data-volume-status]');
+    const volumeBoost = createAudioVolumeBoost(audio, volumeSlider, volumeLabel);
+
+    function updatePlayButton() {
+        const isPlaying = !audio.paused && !audio.ended;
+        playIcon.textContent = isPlaying ? 'Ⅱ' : '▶';
+        playButton.setAttribute('aria-label', `${isPlaying ? 'Pause' : 'Play'} song`);
+        playButton.title = isPlaying ? 'Pause song' : 'Play song';
+    }
+
+    playButton.addEventListener('click', async () => {
+        if (!audio.paused) {
+            audio.pause();
+            return;
+        }
+
+        playButton.disabled = true;
+
+        try {
+            const audioContextReady = volumeBoost.enable();
+            const playbackStarted = audio.play();
+            await Promise.all([audioContextReady, playbackStarted]);
+            volumeStatus.textContent = '';
+        } catch {
+            audio.pause();
+            volumeStatus.textContent = 'Could not play this song. Check your browser audio settings and try again.';
+        } finally {
+            playButton.disabled = false;
+            updatePlayButton();
+        }
+    });
+
+    audio.addEventListener('play', updatePlayButton);
+    audio.addEventListener('pause', updatePlayButton);
+    audio.addEventListener('ended', updatePlayButton);
+});
+
+const game = document.querySelector('[data-song-game]');
+
+if (game) {
+    const audio = game.querySelector('audio');
+    const durationSlider = game.querySelector('[data-clip-duration]');
+    const durationLabel = game.querySelector('[data-duration-label]');
+    const volumeSlider = game.querySelector('[data-game-volume]');
+    const volumeLabel = game.querySelector('[data-volume-label]');
+    const optionsContainer = game.querySelector('[data-game-options]');
+    const message = game.querySelector('[data-game-message]');
+    const startButton = game.querySelector('[data-start-round]');
+    const playButton = game.querySelector('[data-play-clip]');
+    const guessButton = game.querySelector('[data-submit-guess]');
+    const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
+    const volumeBoost = createAudioVolumeBoost(audio, volumeSlider, volumeLabel);
+    let stopTimer;
+    let clipStart = 0;
+    let score = 0;
+    let rounds = 0;
+
+    function waitForAudioMetadata() {
+        if (audio.error) {
+            return Promise.reject(new Error('Could not load this audio file. Try uploading it again.'));
+        }
+
+        if (audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
+            return Promise.resolve();
+        }
+
+        return new Promise((resolve, reject) => {
+            const cleanup = () => {
+                audio.removeEventListener('loadedmetadata', onLoaded);
+                audio.removeEventListener('error', onError);
+            };
+            const onLoaded = () => {
+                cleanup();
+                resolve();
+            };
+            const onError = () => {
+                cleanup();
+                reject(new Error('Could not load this audio file. Try uploading it again.'));
+            };
+
+            audio.addEventListener('loadedmetadata', onLoaded, { once: true });
+            audio.addEventListener('error', onError, { once: true });
+        });
+    }
+
+    durationSlider.addEventListener('input', () => {
+        durationLabel.textContent = `${Number(durationSlider.value).toFixed(1)} seconds`;
+    });
+
+    async function postJson(url, payload) {
+        const response = await fetch(url, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'X-CSRF-TOKEN': csrfToken,
+            },
+            body: JSON.stringify(payload),
+        });
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.message ?? 'Something went wrong. Please try again.');
+        }
+
+        return data;
+    }
+
+    startButton.addEventListener('click', async () => {
+        startButton.disabled = true;
+        message.textContent = 'Choosing a song...';
+
+        try {
+            const data = await postJson(game.dataset.roundUrl, {
+                playlist_id: game.dataset.playlistId,
+            });
+
+            window.clearTimeout(stopTimer);
+            audio.pause();
+            audio.src = data.audio_url;
+            clipStart = Number(data.start_seconds);
+            audio.load();
+            await waitForAudioMetadata();
+            optionsContainer.replaceChildren();
+
+            data.options.forEach(option => {
+                const label = document.createElement('label');
+                const input = document.createElement('input');
+                const title = document.createElement('span');
+
+                label.className = 'game-option';
+                input.type = 'radio';
+                input.name = 'song-choice';
+                input.value = option.id;
+                title.textContent = option.artist
+                    ? `${option.title} — ${option.artist}`
+                    : option.title;
+                label.append(input, title);
+                optionsContainer.append(label);
+            });
+
+            game.querySelector('[data-game-controls]').hidden = false;
+            guessButton.disabled = false;
+            playButton.disabled = false;
+            message.textContent = 'Listen to the clip, then choose your answer.';
+        } catch (error) {
+            message.textContent = error.message;
+        } finally {
+            startButton.disabled = false;
+        }
+    });
+
+    playButton.addEventListener('click', async () => {
+        if (!audio.src) {
+            return;
+        }
+
+        window.clearTimeout(stopTimer);
+        audio.pause();
+
+        try {
+            const audioContextReady = volumeBoost.enable();
+            audio.currentTime = clipStart;
+            const playbackStarted = audio.play();
+
+            await Promise.all([audioContextReady, playbackStarted]);
+            stopTimer = window.setTimeout(() => audio.pause(), Number(durationSlider.value) * 1000);
+        } catch (error) {
+            audio.pause();
+            message.textContent = error.message ?? 'Could not play this audio. Check your browser audio settings and try again.';
+        }
+    });
+
+    guessButton.addEventListener('click', async () => {
+        const selectedOption = optionsContainer.querySelector('input[name="song-choice"]:checked');
+
+        if (!selectedOption) {
+            message.textContent = 'Choose a song before submitting your guess.';
+            return;
+        }
+
+        guessButton.disabled = true;
+
+        try {
+            const data = await postJson(game.dataset.guessUrl, {
+                choice: selectedOption.value,
+                duration: durationSlider.value,
+            });
+            const answer = data.artist ? `${data.title} — ${data.artist}` : data.title;
+
+            rounds += 1;
+            if (data.correct) {
+                score += 1;
+            }
+
+            game.querySelector('[data-score]').textContent = `${score} / ${rounds}`;
+            message.textContent = data.correct
+                ? `Correct! The song was ${answer}.`
+                : `Not quite — the song was ${answer}.`;
+            window.clearTimeout(stopTimer);
+            audio.pause();
+            playButton.disabled = true;
+            optionsContainer.querySelectorAll('input').forEach(input => {
+                input.disabled = true;
+            });
+        } catch (error) {
+            message.textContent = error.message;
+            guessButton.disabled = false;
+        }
+    });
+}
